@@ -148,6 +148,13 @@ def main():
             for channel, misfit in zip(operator.channels, branch.relative_misfit)
         }
         print(f"{name} branch relative misfit: {per_channel}")
+    for target in (25.0, 100.0, 400.0, 1600.0, 6400.0):
+        j = int(np.argmin(np.abs(result.frequency - target)))
+        print(
+            f"sigma/|B| at {result.frequency[j]:7.1f} Hz: "
+            f"real {result.branches['real'].relative_std[j]:6.2%}, "
+            f"imag {result.branches['imag'].relative_std[j]:6.2%}"
+        )
 
     # -----------------------------------------------------------------------
     # Save tabular results
@@ -157,13 +164,20 @@ def main():
             result.frequency,
             result.real,
             result.imag,
+            result.std_real,
+            result.std_imag,
             result.amplitude,
+            result.amplitude_std,
             result.phase,
             reference.real,
             reference.imag,
         ]
     )
-    header = "frequency_Hz,B_real_T_per_A,B_imag_T_per_A,amplitude,phase_rad,ref_real,ref_imag"
+    header = (
+        "frequency_Hz,B_real_T_per_A,B_imag_T_per_A,"
+        "std_real_T_per_A,std_imag_T_per_A,amplitude,amplitude_std,phase_rad,"
+        "ref_real,ref_imag"
+    )
     np.savetxt(
         out_dir / "spectrum.csv",
         table,
@@ -289,10 +303,21 @@ def main():
         ax.set_ylim(-12, 12)
         legend(ax, loc="upper left", ncol=2)
 
-        # (d) amplitude
+        # (d) amplitude with 1-sigma posterior band
         ax = axes[1, 0]
         ax.loglog(result.frequency, np.abs(reference), color=COLORS["grey"], lw=1.5, ls="--", label="reference")
-        ax.loglog(result.frequency, result.amplitude, color=COLORS["green"], lw=1.5, label="extracted")
+        amp = result.amplitude
+        amp_std = result.amplitude_std
+        ax.fill_between(
+            result.frequency,
+            np.maximum(amp - amp_std, 1e-30),
+            amp + amp_std,
+            color=COLORS["green"],
+            alpha=0.18,
+            lw=0,
+            label=r"extracted $\pm1\sigma$",
+        )
+        ax.loglog(result.frequency, amp, color=COLORS["green"], lw=1.5)
         ax.axvspan(result.frequency[band][0], result.frequency[band][-1], color=COLORS["blue"], alpha=0.06, lw=0)
         label(ax, "frequency (Hz)", r"$|B|$  (T/A)")
         deviation = np.abs(result.complex - reference) / np.abs(reference)
@@ -314,10 +339,28 @@ def main():
         label(ax, "frequency (Hz)", "phase (rad)")
         ax.set_ylim(-np.pi, 0.1)
 
-        # (f) real and imaginary parts
+        # (f) real and imaginary parts (with 1-sigma bands)
         ax = axes[1, 2]
-        ax.loglog(result.frequency, -result.real, color=COLORS["blue"], lw=1.4, label=r"$-{\rm Re}(B)$")
-        ax.loglog(result.frequency, -result.imag, color=COLORS["red"], lw=1.4, label=r"$-{\rm Im}(B)$")
+        neg_re = -result.real
+        neg_im = -result.imag
+        ax.fill_between(
+            result.frequency,
+            np.maximum(neg_re - result.std_real, 1e-30),
+            neg_re + result.std_real,
+            color=COLORS["blue"],
+            alpha=0.16,
+            lw=0,
+        )
+        ax.fill_between(
+            result.frequency,
+            np.maximum(neg_im - result.std_imag, 1e-30),
+            neg_im + result.std_imag,
+            color=COLORS["red"],
+            alpha=0.16,
+            lw=0,
+        )
+        ax.loglog(result.frequency, neg_re, color=COLORS["blue"], lw=1.4, label=r"$-{\rm Re}(B)$")
+        ax.loglog(result.frequency, neg_im, color=COLORS["red"], lw=1.4, label=r"$-{\rm Im}(B)$")
         ax.loglog(result.frequency, -reference.real, color=COLORS["blue"], lw=1.0, ls=":", alpha=0.8)
         ax.loglog(result.frequency, -reference.imag, color=COLORS["red"], lw=1.0, ls=":", alpha=0.8)
         label(ax, "frequency (Hz)", r"$-{\rm Re}(B),\;-{\rm Im}(B)$  (T/A)")

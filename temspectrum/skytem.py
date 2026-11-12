@@ -251,8 +251,8 @@ def station_measurements(config: SkyTEMConfig, row) -> dict:
         "UTMX": float(row["UTMX"]),
         "UTMY": float(row["UTMY"]),
         "altitude": float(row["INVALT"]),
-        "line_no": int(row["LINE_NO"]),
-        "record": int(row["RECORD"]),
+        "line_no": int(row["LINE_NO"]) if np.isfinite(row["LINE_NO"]) else -1,
+        "record": int(row["RECORD"]) if np.isfinite(row["RECORD"]) else -1,
     }
 
 

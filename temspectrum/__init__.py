@@ -1,5 +1,18 @@
 # -*- coding: utf-8 -*-
-"""Minimal, dependency-light extraction of TEM spectra from any waveform."""
+"""Forward operator and spectrum extraction for arbitrary-waveform TEM data.
+
+Core stages (compose them freely):
+
+    temspectrum.skytem / dataset   input (SkyTEM .gex + .xyz)
+    temspectrum.forward            build_operator / ForwardOperator
+    temspectrum.extract            extract_spectrum (spectrum + std)
+    temspectrum.sampling           resample_spectrum (optional)
+    temspectrum.standard           write_standard / read_standard
+    temspectrum.octreeem           export_octreeem (converter)
+    temspectrum.workflow           run_skytem_workflow (one-call pipeline)
+"""
+
+__version__ = "0.2.0"
 
 from .dlf import (
     DLF,
@@ -16,9 +29,31 @@ from .inversion import GNResult, difference_matrix, solve_smw
 from .reference import LoopModel, equivalent_radius, halfspace_spectrum, loop_spectrum
 from .waveform import Waveform, half_sine, step_off, trapezoid, triangle
 from .fit import LayeredFitResult, fit_layered_model
-from . import fit, skytem
+from .sampling import (
+    DEFAULT_AEM_FREQUENCIES,
+    DEFAULT_AEM_FREQUENCIES_3,
+    SampledSpectrum,
+    resample_spectrum,
+)
+from .standard import (
+    StationSpectrum,
+    StandardDataset,
+    read_standard,
+    write_standard,
+)
+from .dataset import (
+    SkyTEMSurvey,
+    build_full_operator,
+    extract_station,
+    extract_survey,
+    fit_station_reference,
+    load_skytem_survey,
+    reference_from_model,
+)
+from .octreeem import OctreeEMExport, export_octreeem
+from .workflow import WorkflowConfig, WorkflowResult, run_skytem_workflow
+from . import dataset, fit, octreeem, sampling, skytem, standard, workflow
 
-__version__ = "0.1.0"
 __all__ = [
     "DLF",
     "load_dlf",
@@ -47,6 +82,31 @@ __all__ = [
     "halfspace_spectrum",
     "LayeredFitResult",
     "fit_layered_model",
+    "SampledSpectrum",
+    "resample_spectrum",
+    "DEFAULT_AEM_FREQUENCIES",
+    "DEFAULT_AEM_FREQUENCIES_3",
+    "StationSpectrum",
+    "StandardDataset",
+    "write_standard",
+    "read_standard",
+    "SkyTEMSurvey",
+    "load_skytem_survey",
+    "build_full_operator",
+    "fit_station_reference",
+    "reference_from_model",
+    "extract_station",
+    "extract_survey",
+    "OctreeEMExport",
+    "export_octreeem",
+    "WorkflowConfig",
+    "WorkflowResult",
+    "run_skytem_workflow",
+    "dataset",
     "fit",
+    "octreeem",
+    "sampling",
     "skytem",
+    "standard",
+    "workflow",
 ]

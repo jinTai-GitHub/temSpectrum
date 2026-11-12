@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "temspectrum"
-version = "0.1.0"
+version = "0.2.0"
 description = "Forward operator and regularized spectrum extraction for arbitrary-waveform TEM data"
 readme = "README.md"
 requires-python = ">=3.9"

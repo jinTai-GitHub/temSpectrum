@@ -1,17 +1,22 @@
 # temspectrum
 
-**从任意发射波形的瞬变电磁（TEM）时间域数据中提取系统频谱。**
+**从任意发射波形的瞬变电磁（TEM）时间域数据中提取系统频谱，并输出可反演的测区数据集。**
 
-这个项目只保留两件事：
+这个项目做四件事，可以自由拼接：
 
 1. **构建正演算子**：把频率域响应 `B(f)` 映射为任意波形、任意测道时刻的时间域响应 `y(t)`；
-2. **提取频谱**：给定实测/合成的 `y(t)` 与波形、测道时刻，用对数域高斯–牛顿反演恢复 `B(f)` 的实部与虚部。
+2. **提取频谱与不确定度**：对数域高斯–牛顿反演恢复 `B(f)` 的实部/虚部，并由逆 Hessian
+   按误差传播给出每个频点的 1σ 标准差；
+3. **测区标准格式**：把单站结果组合成“信息文件 + 数据表”的 SkyTEM 风格测区数据集，
+   可先插值到指定的 3–5 个 AEM 频点；
+4. **octreeEM 导出**：把标准格式转成 octreeEM 的 `vfem-obs v2` AEM 观测表和可运行的
+   `case.json` 模板。
 
 项目是把原 `time2FreqTEM` 项目中真正有用的那一条链路
 （`utils_dlfFWD.py` 的时频算子 + `utils_gaussNewton.py` 的 `gauss_newton_gx_adjoint3`
 + `utils_deConv260528.py` 的 `spectra_extract_gx_api3`）抽出来、去掉对比算法与绘图脚本后的
 最小实现。算子的数值定义、DLF 系数、反演迭代策略都与原实现保持一致；原项目里的
-MGDA/Fliege、SMW 求解、对数域正演、谱光滑与冲激响应光滑约束都保留。
+MGDA/Fliege、SMW 求解、对数域正演、谱光滑与冲激响应光滑约束、协方差输出都保留。
 
 ---
 
@@ -76,6 +81,9 @@ result = ts.extract_spectrum(
 print(result.summary())
 B_ext = result.complex                               # = real + i*imag
 freq  = result.frequency
+std_re = result.std_real                             # 1σ of Re(B)
+std_im = result.std_imag                             # 1σ of Im(B)
+std_amp = result.amplitude_std                       # 1σ of |B|
 ```
 
 ### 正演：`synthesize`
@@ -101,11 +109,14 @@ res = ts.extract_spectrum(
     lambda_factor=1e3, max_iter=1000, rms_tol=1.0,
 )
 res.real, res.imag, res.amplitude, res.phase
-res.branches["real"].predicted        # 每个测道的重建响应
+res.std_real, res.std_imag, res.amplitude_std       # 1σ（见 §4）
+res.branches["real"].predicted        # 每个测道的重建响应（缺失测道为 NaN）
 res.branches["real"].relative_misfit  # 数据相对残差
+res.branches["real"].relative_std     # 逐频点相对标准差
 ```
 
 `relative_error` 在内部转成对数域权重 `1/(2*rel)`；`rms_tol=1` 表示“残差达到噪声水平”。
+非有限或非正的测道数据/误差会被忽略（`NaN` 可以作为缺失测道直接传入）。
 
 ---
 
@@ -162,6 +173,26 @@ phi(x) = 1/2 sum_j alpha_j || w_j (log((A_j p)^2) - log(y_j^2)) ||^2
 - 线性系统用 **SMW（Sherman–Morrison–Woodbury）** 求解，不显式构造/求逆模型空间 Hessian；
 - 强 Wolfe 线搜索、正则化参数自适应、协方差输出，均沿用原实现。
 
+### 不确定度（误差传播）
+
+`gauss_newton_multi` 在收敛点返回对数谱空间的逆 Hessian `C_x`（协方差）。令
+`p = -B_part = exp(x)`，一阶误差传播（delta 方法）为
+
+```
+C_B = diag(p) C_x diag(p)
+σ_B = sqrt(diag(C_B)) = |p| * sqrt(diag(C_x))
+```
+
+`extract_spectrum` 对实部/虚部分支各做一次，得到 `branch.std`（T/A）；`|B|` 的 1σ 再由
+
+```
+σ_|B| = sqrt( (Re(B)/|B| σ_Re)^2 + (Im(B)/|B| σ_Im)^2 )
+```
+
+给出（`SpectrumResult.amplitude_std`）。注意这是**正则化后的后验**标准差：数据项越弱、
+参考先验越强，`σ` 越小；它不是纯数据反演的误差，也不包含参考模型本身的系统误差。
+本次单站示例在 25 Hz 处 `σ/|B| ≈ 5–13%`，在 400–6400 Hz 处约 `1–3%`。
+
 原实现的全部选项都在 `extract_spectrum` 中保留：`obj_weights`、`rms_stop`、
 `mgda_norm`、`mgda_weight_mode`、`mo_solver`（`mgda` / `fliege`）、`fliege_beta`。
 
@@ -210,8 +241,10 @@ python examples/03_skytem_field_data.py --gex ... --xyz ...
 3. 由波形 + 有效测道构建 `ForwardOperator`；
 4. 用 3 层模型拟合测道（`fit_layered_model`），得到参考谱 `B_ref`（结果缓存在
    `results/03_skytem_5590/reference_model.json`）；
-5. `extract_spectrum` 分别反演实部/虚部；
-6. 输出 `spectrum.csv`、`spectrum.npz`、`summary.json` 和一张 6 面板图。
+5. `extract_spectrum` 分别反演实部/虚部，并由逆 Hessian 传播得到每个频点的 1σ；
+6. 输出 `spectrum.csv`（含 `std_real/std_imag/amplitude_std`）、`spectrum.npz`、
+   `summary.json` 和一张 6 面板图（σ 数值在 `spectrum.csv`；图在本地
+   `results/03_skytem_5590/` 生成，结果目录不入库）。
 
 ### 本次结果（station 206301 / 5590）
 
@@ -220,6 +253,7 @@ python examples/03_skytem_field_data.py --gex ... --xyz ...
 - 数据相对残差：LM `3.3%`（实部）/ `3.4%`（虚部），HM `2.6%`（实部/虚部几乎相同）；
   数据相对误差约 3%–7%，已到噪声水平；
 - 提取谱与参考谱最大相对偏差 `1.7%`；
+- 不确定度：25 Hz 处 `σ/|B| ≈ 13%`（实部）/ `5%`（虚部），400–6400 Hz 处约 `1–3%`；
 - 输出：`results/03_skytem_5590/`。
 
 ![SkyTEM 实测频谱提取结果](docs/figures/skytem_spectrum_preview.png)
@@ -231,13 +265,167 @@ python examples/03_skytem_field_data.py --gex ... --xyz ...
 
 ---
 
-## 6. 示例
+## 6. 测区数据集：标准格式、采样与工作流
+
+### 6.1 模块化流程
+
+```
+数据输入  →  频谱提取  →  频谱采样插值（可选）  →  标准输出  →  octreeEM 导出
+```
+
+| 阶段 | 模块 / 入口 | 说明 |
+|---|---|---|
+| 数据输入 | `temspectrum.skytem` / `temspectrum.dataset` | 读 `.gex` + `.xyz`；`load_skytem_survey` |
+| 频谱提取 | `temspectrum.forward` + `temspectrum.extract` | `build_operator` / `extract_spectrum`（含 1σ） |
+| 采样插值 | `temspectrum.sampling` | `resample_spectrum`（PCHIP，log f） |
+| 标准输出 | `temspectrum.standard` | `write_standard` / `read_standard` |
+| octreeEM | `temspectrum.octreeem` | `export_octreeem` |
+| 一键流程 | `temspectrum.workflow` | `run_skytem_workflow(WorkflowConfig(...))` |
+
+每个阶段都可以单独调用；`run_skytem_workflow` 只是把它们串起来的薄封装。
+
+### 6.2 标准格式（两个文件）
+
+仿照 SkyTEM 的“信息文件 + 数据表”：
+
+**`spectrum_info.json`** —— 频点、参考谱、参考模型、采集几何、反演设置、列映射、QC：
+
+```json
+{
+  "format": "temspectrum-standard-v1",
+  "n_stations": 10609,
+  "frequencies_hz": [25, 100, 400, 1600, 6400],
+  "frequency_labels": ["01", "02", "03", "04", "05"],
+  "base_columns": ["LINE_NO", "RECORD", "UTMX", "UTMY", "TIMESTAMP",
+                   "ELEVATION", "ALT", "INVALT", "INVALTSTD"],
+  "spectrum_columns": {
+    "real": ["SPEC_DAT_RE_01", "SPEC_STD_RE_01", "..."],
+    "imag": ["SPEC_DAT_IM_01", "SPEC_STD_IM_01", "..."]
+  },
+  "units": {"spectrum": "T/A (per unit current, single-turn equivalent)",
+            "spectrum_std": "T/A (posterior 1-sigma)"},
+  "reference": {"model": {...}, "height_m": 36.225,
+                "frequency_hz": [...], "spectrum_real": [...], "spectrum_imag": [...]},
+  "settings": {"lambda_factor": 100, "obj_weights": [1, 1],
+               "acquisition": {"loop_area_m2": 337.04, "rx_offset_m": [-13.25, 0, -2]},
+               "..." : "..."}
+}
+```
+
+**`spectrum_data.csv`** —— 一行一个测点，基础列之后是实部块和虚部块：
+
+```
+LINE_NO,RECORD,UTMX,UTMY,TIMESTAMP,ELEVATION,ALT,INVALT,INVALTSTD,
+SPEC_DAT_RE_01,SPEC_STD_RE_01,SPEC_DAT_RE_02,SPEC_STD_RE_02,...,SPEC_DAT_RE_05,SPEC_STD_RE_05,
+SPEC_DAT_IM_01,SPEC_STD_IM_01,...,SPEC_DAT_IM_05,SPEC_STD_IM_05
+```
+
+每个频点一对 `SPEC_DAT` / `SPEC_STD`；缺失/失败测点写 `nan`。
+另有 `spectrum_qc.csv`：`LINE_NO,RECORD,FLAG,N_LM,N_HM,RMS_REAL,RMS_IMAG,NOTE`
+（`FLAG=0` 正常，`1` 有效测道不足，`2` 反演异常）。
+
+### 6.3 频谱采样（可选）
+
+全谱有 ~130 个 DLF 频点，但 AEM 三维反演通常只用几个频点。`resample_spectrum`
+把复谱、标准差、参考谱一起插值到目标频率（默认在 `log10(f)` 上做 PCHIP）：
+
+```python
+sampled = ts.resample_spectrum(result, (100, 400, 1600))
+sampled.real, sampled.imag, sampled.std_real, sampled.std_imag
+```
+
+默认频点：
+
+```python
+ts.DEFAULT_AEM_FREQUENCIES    # (25, 100, 400, 1600, 6400) Hz
+ts.DEFAULT_AEM_FREQUENCIES_3  # (100, 400, 1600) Hz
+```
+
+目标频率必须在提取频段内；`extrapolate=True` 可外推，但外推段没有数据约束。
+
+### 6.4 全测区结果（MCWD3，10 610 个测点）
+
+```bash
+python examples/04_survey_dataset.py
+# 快速验证：--max-stations 200 --out results/_test
+```
+
+本次运行：
+
+- 输入 10 610 行；1 行 `RECORD` 缺失被跳过，输出 **10 609** 个测点；
+- 5 个频点：25 / 100 / 400 / 1600 / 6400 Hz；
+- 全部 `FLAG=0`，用时约 **94 s**（参考模型缓存后重跑）；
+- 输出：`results/survey/spectrum_info.json`、`spectrum_data.csv`（4.65 MB）、
+  `spectrum_qc.csv`、`reference_model.json`、`workflow_summary.json`。
+
+> 测区图保存在本地 `results/survey/survey_map_preview.png`（结果目录不入库；
+> 运行示例 04 可重新生成）。
+
+> 计算方式：**一个全测道算子**（LM 21 + HM 28）只建一次，所有测点共享；缺失测道用
+> NaN 掩码在反演中剔除；参考谱用 3 层区域模型在测区中位飞行高度上算一次。
+> `spectrum_info.json` 的 `reference.height_m` 是这个**评估高度**（36.225 m），
+> `reference.model.height_m` 是参考模型在 5590 站拟合时的**拟合高度**（33.91 m）。
+
+---
+
+## 7. octreeEM 数据导出
+
+```bash
+# 单条测线 + 3 个频点，生成可运行的 case（默认 206301）
+python examples/05_octreeem_export.py --validate
+
+# 全部测点，只写观测表（不生成巨大的 case）
+python examples/05_octreeem_export.py --all-stations --no-case
+
+# 5 个频点、另一条线
+python examples/05_octreeem_export.py --frequencies 25,100,400,1600,6400 --lines 100101
+```
+
+`export_octreeem` 输出：
+
+| 文件 | 内容 |
+|---|---|
+| `octreeem_obs.txt` | `vfem-obs v2` AEM 表（18 列，场单位 A/m） |
+| `case.json` | survey + 数据 + 半空间网格配方的最小可运行模板 |
+| `export.json` | 局部坐标原点、频点、符号约定、路径 |
+
+关键约定：
+
+- 提取谱是 `B = μ0 H`（T/A）；octreeEM 的场是 `H`（A/m），所以
+  `H = B / μ0`。
+- AEM 数据表的列是 `srcKey srcX ... srcMom freq recKey recX ... re im`；
+  `srcMom=1`，case 的 `moment = 337.04 A·m²`（1 A × 回线面积），
+  这样单位电流的回线响应与提取谱一致。
+- **虚部符号**：默认 `im = -H.imag`（与 octreeEM `cases/survey441` 的 AEM 基线相位一致）；
+  若你的 case 用相反约定，加 `--no-conjugate`。
+- 源在回线中心，接收点在 GEX 偏移处：`source - receiver = (13.25, 0, -2)` m（z 向下）。
+- 坐标平移：`x,y` 减去测区最小 UTM，`z=-INVALT`（地面 z=0）；原点写在 `export.json`。
+
+本次导出：
+
+- `results/survey/octreeem_line206301/`：139 个测点 × 3 频点 = 417 行；
+  `case.json` 已用 `mesh_backend --validate` 校验通过；
+- `results/survey/octreeem_all/`：10 609 个测点 × 3 频点 = 31 827 行，只写观测表；
+- 频点默认 100 / 400 / 1600 Hz；可用 `--frequencies` 选任意子集（3–5 个）。
+  注意：`--frequencies` 必须是**标准数据集里已有的频点**（先在 `examples/04` 的
+  `--frequencies` / `WorkflowConfig.frequencies` 里定义）；exporter 只做选择，不做二次插值。
+
+> ⚠ octreeEM 当前的数据权重是**全局** `relativeNoise + floor`，不读取逐点 `SPEC_STD`；
+> 逐点标准差保留在标准数据表中，后续可在 octreeEM 侧扩展逐行权重。
+> 生成的 `case.json` 是**模板**：网格尺寸、IE 盒、正则化参数需要按实际测区和机器再调；
+> 10 609 个源的 case 没有生成（太大），先用单线 case 跑通再扩测线。
+
+---
+
+## 8. 示例
 
 | 脚本 | 内容 | 输出 |
 |---|---|---|
 | `examples/01_forward_operator.py` | 构建算子；层状模型谱 → 合成响应；实部/虚部一致性 | `results/01_forward_operator/` |
 | `examples/02_synthetic_extraction.py` | 合成含噪数据 → 拟合参考 → 提取 → 与真值对比 | `results/02_synthetic_extraction/` |
-| `examples/03_skytem_field_data.py` | SkyTEM 实测站频谱提取 | `results/03_skytem_5590/` |
+| `examples/03_skytem_field_data.py` | SkyTEM 实测站频谱提取（σ 在 CSV） | `results/03_skytem_5590/` |
+| `examples/04_survey_dataset.py` | 全测区 10 609 站 → 标准格式 + 测区图 | `results/survey/` |
+| `examples/05_octreeem_export.py` | 标准格式 → octreeEM 观测表/case；选频点、选测线 | `results/survey/octreeem_*` |
 
 图件按论文风格保存：`PNG 1200 dpi + PDF + 150 dpi preview`，透明底、Times New Roman、
 scienceplots。
@@ -254,13 +442,21 @@ scienceplots。
   `obj_weights=[1, 1]`，新实现与原 `spectra_extract_gx_api3` 恢复的复谱中位相对差
   `0.52%`、90 分位 `1.06%`；两者相对真值的偏差也一致（都受同一个参考先验影响），
   说明差异只是网格/插值的毫厘。
+- **不确定度**：协方差由逆 Hessian 按 delta 方法传播；噪声从 1% 加倍到 2% 时中位
+  `σ` 约翻倍（测试 `test_std_scales_with_noise`）。单站实测在 25 Hz 处 `σ/|B| ≈ 5–13%`，
+  400–6400 Hz 处约 `1–3%`；全谱中位数较大是因为包含了两端无数据约束的频点。
+- **全测区**：10 610 行输入 → 10 609 站（1 行缺 `RECORD` 跳过），5 频点，全部
+  `FLAG=0`，约 94 s；标准数据 4.65 MB。
+- **octreeEM**：单线 139 站 × 3 频点 = 417 行，`case.json` 通过
+  `mesh_backend --validate`；全部测点观测表 31 827 行。
 - **实测**：见上一节。
 
 ---
 
-## 7. API 一览
+## 9. API 一览
 
 ```python
+# --- 正演与单站提取 ---------------------------------------------------
 temspectrum.build_operator(channels, dlf=None, interp_order=5, n_quad=3)
 temspectrum.Channel(name, times, waveform)
 temspectrum.Waveform(time, amplitude)
@@ -273,19 +469,46 @@ operator.impulse_response(part, spectrum_part)
 operator.synthesize(part, spectrum_part, channel=None)
 operator.synthesize_complex(spectrum, channel=None)
 
-temspectrum.extract_spectrum(operator, observed, reference, *, relative_error=0.03, ...)
-temspectrum.SpectrumResult   # frequency, real, imag, complex, amplitude, phase, branches
+temspectrum.extract_spectrum(operator, observed, reference, *,
+                             relative_error=0.03, ...)
+temspectrum.SpectrumResult
+# frequency, real, imag, complex, amplitude, phase,
+# std_real, std_imag, amplitude_std, branches
 
-temspectrum.LoopModel(resistivity, depth, height, radius, n_turns=1.0, rx_offset=(0,0,0))
+# --- 采样 / 标准格式 ---------------------------------------------------
+temspectrum.resample_spectrum(result, frequencies, method="pchip")
+temspectrum.SampledSpectrum
+temspectrum.DEFAULT_AEM_FREQUENCIES    # 5 频点
+temspectrum.DEFAULT_AEM_FREQUENCIES_3  # 3 频点
+
+temspectrum.StandardDataset / StationSpectrum
+temspectrum.write_standard(dataset, info_path, data_path, qc_path=...)
+temspectrum.read_standard(info_path, data_path)
+
+# --- 测区 / 工作流 -----------------------------------------------------
+temspectrum.load_skytem_survey(gex, xyz)
+temspectrum.build_full_operator(survey)
+temspectrum.fit_station_reference(survey, line, record, n_layers=3)
+temspectrum.reference_from_model(operator, model, height=...)
+temspectrum.extract_station(operator, survey, row, reference, frequencies, ...)
+temspectrum.extract_survey(survey, operator, reference, frequencies, ...)
+temspectrum.WorkflowConfig(...)
+temspectrum.run_skytem_workflow(config)
+
+# --- 参考谱 / octreeEM -------------------------------------------------
+temspectrum.LoopModel(resistivity, depth, height, radius, n_turns=1.0,
+                      rx_offset=(0,0,0))
 temspectrum.loop_spectrum(frequencies, model)          # empymod, 二次场 B=mu0*H
 temspectrum.halfspace_spectrum(frequencies, rho, height=..., radius=...)
-temspectrum.fit.fit_layered_model(operator, data, relative_error, n_layers=3, ...)
-temspectrum.skytem.parse_gex / read_xyz / select_station / station_measurements / make_channels
+temspectrum.fit_layered_model(operator, data, relative_error, n_layers=3, ...)
+temspectrum.export_octreeem(dataset, out_dir, frequencies=..., lines=..., ...)
+temspectrum.skytem.parse_gex / read_xyz / select_station /
+    station_measurements / make_channels
 ```
 
 ---
 
-## 8. 目录
+## 10. 目录
 
 ```
 temSpectrum/
@@ -294,19 +517,25 @@ temSpectrum/
 │   ├── waveform.py     # 分段线性波形与标准波形
 │   ├── forward.py      # Channel / ForwardOperator / build_operator
 │   ├── inversion.py    # 对数域 Gauss-Newton + MGDA/Fliege + SMW + 线搜索
-│   ├── extract.py      # extract_spectrum / SpectrumResult
+│   ├── extract.py      # extract_spectrum（谱 + 1σ）/ SpectrumResult
 │   ├── reference.py    # empymod 1D 参考谱（可选）
 │   ├── fit.py          # 少量层拟合参考模型（可选）
 │   ├── skytem.py       # SkyTEM .gex/.xyz 读取
+│   ├── sampling.py     # 频谱重采样（复谱 + 标准差 + 参考谱）
+│   ├── standard.py     # 标准格式：信息 JSON + 数据 CSV + QC
+│   ├── dataset.py      # 全测区：共享算子、参考谱、逐站提取
+│   ├── octreeem.py     # vfem-obs AEM 表 + case.json 模板
+│   ├── workflow.py     # 一键流程（输入→提取→采样→标准→octreeEM）
 │   └── data/key81_2009.npz  # 81 点 Key 2009 DLF 系数
-├── examples/
-├── tests/
-└── results/
+├── examples/           # 01–05
+├── tests/              # 13 个测试
+├── docs/figures/       # README 预览图
+└── results/            # 本地生成（.gitignore）
 ```
 
 ---
 
-## 9. 局限与注意事项
+## 11. 局限与注意事项
 
 1. **谱的非唯一性**：测道数（~50）远少于频率点数（~130），高频/低频边缘由光滑先验和
    参考谱控制。提取谱应理解为“在给定参考与光滑约束下、与数据一致的一条谱”，
@@ -319,10 +548,20 @@ temSpectrum/
 4. **数据归一化**：SkyTEM `.xyz` 已按电流和面积归一化；本项目按 `data * area` 还原为
    “单位峰值电流、单匝”响应，`n_turns=1`。若处理其他系统，请确认数据是否按匝数归一化。
 5. **`mgda_norm="raw"` 的退化**：见 §4 的经验说明。
+6. **后验不确定度**：`std` 是“数据 + 光滑正则化”后的后验 1σ，不是纯数据误差；参考模型的
+   系统误差不在其中。弱约束频段（两端）的 `σ/|B|` 会明显变大。
+7. **octreeEM 虚部符号**：`export_octreeem` 默认 `im = -H.imag`，依据是
+   `cases/survey441` 的 AEM 基线相位；换参考或换正演约定时先用一个小 case 验证再跑大反演。
+8. **octreeEM 权重**：当前 `dataWeights` 是全局 `relativeNoise + floor`，逐点 `SPEC_STD`
+   还没有接入；标准数据表保留了逐点标准差，方便以后扩展。
+9. **case.json 是模板**：网格根盒/加密等级、IE 盒、正则化、迭代数都按测区规模再调；
+   10 609 个源的 case 没有生成，先用单线 case 跑通再扩线。
+10. **测点数**：MCWD3 原始 10 610 行中有 1 行 `RECORD` 缺失，标准数据集输出 10 609 站；
+   `workflow_summary.json` 记录了 `n_input_stations` 与 `n_skipped_missing_metadata`。
 
 ---
 
-## 10. 数据与致谢
+## 12. 数据与致谢
 
 - 原始算法与 DLF 时频算子：`time2FreqTEM`（李金泰），本项目的数值定义以其为准；
 - 实测数据：SEG-NS 2024 SimPEG 教程（Salinas Valley SkyTEM，MCWRA / Aqua Geo Frameworks），

@@ -1,0 +1,418 @@
+# -*- coding: utf-8 -*-
+"""Export a standard spectrum dataset to octreeEM's AEM input format.
+
+octreeEM reads AEM observed data as a ``vfem-obs v2`` table
+(``src/core/obs_io.h``):
+
+    # vfem-obs v2 | sourceType=aem-moving | units: length=m freq=Hz moment=A*m^2 field=A/m
+    srcKey srcX srcY srcZ srcDirX srcDirY srcDirZ srcMom freq recKey recX recY recZ recDirX recDirY recDirZ re im
+
+One row = one (station, frequency) measurement.  The extracted spectrum is
+``B = mu0*H`` (T/A); octreeEM expects ``H`` in A/m.  The AEM synthetic
+baseline in ``cases/survey441`` uses the conjugate phase relative to the
+1-D loop reference, so the default export writes ``im = -H.imag``;
+pass ``conjugate=False`` if your octreeEM case uses the other convention.
+
+The exporter also writes a ready-to-run ``case.json`` (survey + data +
+simple halfspace mesh recipe) and an ``export.json`` sidecar with the local
+coordinate origin and the conversion settings.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+
+from .standard import StandardDataset
+
+__all__ = ["OctreeEMExport", "select_frequencies", "export_octreeem"]
+
+MU0 = 4e-7 * np.pi
+
+OBS_HEADER = (
+    "srcKey srcX srcY srcZ srcDirX srcDirY srcDirZ srcMom freq recKey "
+    "recX recY recZ recDirX recDirY recDirZ re im"
+)
+OBS_META = (
+    "# vfem-obs v2 | sourceType=aem-moving | "
+    "units: length=m freq=Hz moment=A*m^2 field=A/m"
+)
+
+
+@dataclass
+class OctreeEMExport:
+    """Paths and summary of an octreeEM export."""
+
+    obs_path: Path
+    case_path: Path | None
+    sidecar_path: Path
+    origin: tuple[float, float, float]
+    frequencies: np.ndarray
+    n_stations: int
+    n_rows: int
+
+
+def select_frequencies(dataset: StandardDataset, requested=None) -> tuple[np.ndarray, np.ndarray]:
+    """Match requested frequencies to the standard dataset.
+
+    Returns ``(frequencies, indices)``.  A requested value must match a
+    stored frequency to a relative tolerance of 1e-6.
+    """
+    if requested is None:
+        return dataset.frequencies.copy(), np.arange(dataset.n_frequencies)
+    requested = np.asarray(requested, dtype=float).ravel()
+    if requested.size == 0 or np.any(requested <= 0):
+        raise ValueError("requested frequencies must be positive")
+    idx = []
+    for value in requested:
+        j = int(np.argmin(np.abs(dataset.frequencies - value)))
+        if abs(dataset.frequencies[j] - value) > 1e-6 * value:
+            raise ValueError(
+                f"frequency {value:g} Hz is not in the standard dataset "
+                f"(available: {dataset.frequencies.tolist()})"
+            )
+        if j in idx:
+            raise ValueError(f"duplicate frequency {value:g} Hz")
+        idx.append(j)
+    order = np.argsort(requested)
+    return requested[order], np.asarray(idx, dtype=int)[order]
+
+
+def _select_stations(dataset: StandardDataset, lines, every, max_stations):
+    stations = [
+        s for s in dataset.sorted_stations() if s.flag == 0 and s.spectrum is not None
+    ]
+    if lines is not None:
+        wanted = {int(v) for v in lines}
+        stations = [s for s in stations if int(s.line_no) in wanted]
+    if every and int(every) > 1:
+        stations = stations[:: int(every)]
+    if max_stations is not None:
+        stations = stations[: int(max_stations)]
+    return stations
+
+
+def _recipe(lo, hi, depth, inv_region: bool, sigma_bg: float):
+    entities = [
+        {"name": "air", "kind": "base"},
+        {"name": "terrain", "kind": "plane", "point": [0, 0, 0], "normal": [0, 0, 1], "thickness": 0},
+        {"name": "earth", "kind": "cut", "target": "air", "surface": "terrain", "side": "positive"},
+    ]
+    materials = [
+        {"domain": "air", "sigma": 1e-8},
+        {"domain": "earth", "sigma": sigma_bg},
+    ]
+    mesh_domain = [{"name": "earth", "boundaryDepth": 4}]
+    if inv_region:
+        entities.append(
+            {
+                "name": "inv_region",
+                "kind": "box",
+                "lo": [lo[0], lo[1], 0.0],
+                "hi": [hi[0], hi[1], float(depth)],
+            }
+        )
+        mesh_domain.append(
+            {"name": "inv_region", "boundaryDepth": 7, "insideDepth": 6}
+        )
+        materials.append({"domain": "inv_region", "sigma": sigma_bg})
+    return {
+        "geometry": {
+            "lo": [float(lo[0]), float(lo[1]), float(lo[2])],
+            "hi": [float(hi[0]), float(hi[1]), float(hi[2])],
+            "minDepth": 4,
+            "maxDepth": 8,
+            "entities": entities,
+        },
+        "mesh": {"domain": mesh_domain, "surface": [], "point": []},
+        "materials": materials,
+    }
+
+
+def export_octreeem(
+    dataset: StandardDataset,
+    out_dir,
+    *,
+    frequencies=None,
+    lines=None,
+    every: int = 1,
+    max_stations: int | None = None,
+    conjugate: bool = True,
+    z_mode: str = "agl",
+    rx_offset=None,
+    loop_area: float | None = None,
+    moment: float | None = None,
+    source_key: str = "AEM",
+    case_name: str = "temspectrum_aem",
+    obs_name: str = "octreeem_obs.txt",
+    write_case: bool = True,
+    sigma_background: float = 0.02,
+    depth_m: float = 800.0,
+    margin_m: float = 800.0,
+    verbose: bool = True,
+) -> OctreeEMExport:
+    """Write an octreeEM AEM observation table and a case template.
+
+    Parameters
+    ----------
+    dataset : StandardDataset
+        Output of :func:`temspectrum.standard.read_standard`.
+    out_dir : path
+        Destination directory.
+    frequencies : sequence, optional
+        Subset of the standard frequencies to export (3-5 is typical);
+        default = all.
+    lines : sequence, optional
+        Keep only these ``LINE_NO`` values.
+    every, max_stations : optional
+        Decimate / truncate the station list (useful for a first run).
+    conjugate : bool
+        Write ``im = -H.imag`` (default, matches octreeEM's AEM
+        ``survey441`` baseline phase).
+    z_mode : {'agl', 'absolute'}
+        ``agl``: receiver z = -INVALT (flat ground at z=0).
+        ``absolute``: z = -(ELEVATION + INVALT).
+    rx_offset : tuple
+        GEX receiver offset ``(x, y, dz)`` in the z-up frame (default the
+        SkyTEM value).  The source (loop centre) is the station point.
+    loop_area : float
+        Transmitter area (m^2); the case nominal moment is
+        ``loop_area * 1 A``.
+    moment : float, optional
+        Override the case ``moment`` (A*m^2).
+    """
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    acquisition = dataset.settings.get("acquisition", {}) if dataset.settings else {}
+    if loop_area is None:
+        loop_area = float(acquisition.get("loop_area_m2", 337.04))
+    if rx_offset is None:
+        rx_offset = tuple(acquisition.get("rx_offset_m", (-13.25, 0.0, -2.0)))
+    freq, freq_idx = select_frequencies(dataset, frequencies)
+    stations = _select_stations(dataset, lines, every, max_stations)
+    if not stations:
+        raise ValueError("no usable stations after filtering")
+
+    origin_x = float(min(s.utmx for s in stations))
+    origin_y = float(min(s.utmy for s in stations))
+    origin = (origin_x, origin_y, 0.0)
+    rx = tuple(float(v) for v in rx_offset)
+    src_offset = (-rx[0], -rx[1], rx[2])  # source - receiver, z down
+    moment_value = float(loop_area if moment is None else moment)
+
+    rows, positions, rec_keys = [], [], []
+    for i, station in enumerate(stations, start=1):
+        spec = station.spectrum
+        values = []
+        bad = False
+        for j in freq_idx:
+            b = complex(spec.real[j], spec.imag[j]) if spec.real is not None else complex(np.nan, np.nan)
+            if not np.isfinite(b.real) or not np.isfinite(b.imag):
+                bad = True
+                break
+            h = b / MU0
+            im = -h.imag if conjugate else h.imag
+            values.append((float(h.real), float(im)))
+        if bad:
+            continue
+
+        x = float(station.utmx) - origin_x
+        y = float(station.utmy) - origin_y
+        if z_mode == "agl":
+            z = -float(station.invalt)
+        elif z_mode == "absolute":
+            z = -(float(station.elevation) + float(station.invalt))
+        else:
+            raise ValueError("z_mode must be 'agl' or 'absolute'")
+        src = (x, y, z)
+        rec = (x + rx[0], y + rx[1], z - rx[2])  # GEX z-up offset -> z-down
+        rec_key = f"rec{len(positions) + 1:04d}"
+        positions.append([rec[0], rec[1], rec[2]])
+        rec_keys.append(rec_key)
+        for f, (re, im) in zip(freq, values):
+            rows.append(
+                [
+                    source_key,
+                    f"{src[0]:.6f}", f"{src[1]:.6f}", f"{src[2]:.6f}",
+                    "0", "0", "1", "1",
+                    f"{float(f):.6f}",
+                    rec_key,
+                    f"{rec[0]:.6f}", f"{rec[1]:.6f}", f"{rec[2]:.6f}",
+                    "0", "0", "1",
+                    f"{re:.12e}", f"{im:.12e}",
+                ]
+            )
+
+    if not rows:
+        raise ValueError("no station had finite spectra at the selected frequencies")
+
+    obs_path = out_dir / obs_name
+    lines_out = [OBS_META, OBS_HEADER] + [" ".join(r) for r in rows]
+    obs_path.write_text("\n".join(lines_out) + "\n", encoding="utf-8")
+
+    # ---- survey / case --------------------------------------------------
+    freqs = [float(v) for v in freq]
+    xs = [p[0] for p in positions]
+    ys = [p[1] for p in positions]
+    zs = [p[2] for p in positions]
+    xmin, xmax = min(xs), max(xs)
+    ymin, ymax = min(ys), max(ys)
+    z_air = min(zs) - 200.0
+    z_bottom = max(float(depth_m), 200.0) + 200.0
+    lo = (xmin - margin_m, ymin - margin_m, z_air)
+    hi = (xmax + margin_m, ymax + margin_m, z_bottom)
+    forward_recipe = _recipe(lo, hi, depth_m, inv_region=False, sigma_bg=sigma_background)
+    inversion_recipe = _recipe(lo, hi, depth_m, inv_region=True, sigma_bg=sigma_background)
+
+    source = {
+        "srcKey": source_key,
+        "type": "movingDipole",
+        "geometry": "point",
+        "moment": moment_value,
+        "momentUnit": "A*m^2",
+        "defaultDir": [0, 0, 1],
+        "offset": [float(src_offset[0]), float(src_offset[1]), float(src_offset[2])],
+        "freqs": freqs,
+    }
+    receiver = {
+        "positions": positions,
+        "keys": rec_keys,
+        "fieldTypes": [0, 0, 0, 0, 0, 1],
+        "forSrcKey": source_key,
+        "method": {
+            "ieBox": {
+                "lo": [-600.0, -600.0, -600.0],
+                "hi": [600.0, 600.0, 600.0],
+                "perReceiver": True,
+            }
+        },
+    }
+    survey = {"sources": [source], "receivers": [receiver]}
+    method = {
+        "LmethodDefault": "LiemLayered",
+        "LstorageDefault": "mmap",
+        "ieBoxDefault": {
+            "lo": [-600.0, -600.0, -600.0],
+            "hi": [600.0, 600.0, 600.0],
+            "perReceiver": True,
+        },
+        "background": {
+            "FEM": {"layered": {"sigma": [1e-8, float(sigma_background)], "depth": [0]}},
+            "IEM": {"sigmaGreen": 1e-8},
+        },
+        "solver": {
+            "blrMode": 0, "blrRelax": 0, "oocMode": 0, "oocBudgetMB": 0,
+            "oocAutoN": 500000, "oocAutoNnz": 10000000, "oocAutoMB": 2048,
+        },
+    }
+    case = {
+        "version": 4,
+        "name": case_name,
+        "description": (
+            "TEM spectrum inversion input generated by temSpectrum. "
+            f"origin=({origin_x:.3f}, {origin_y:.3f}) m; "
+            f"{len(positions)} stations; freqs={freqs} Hz; "
+            f"spectrum converted B=mu0*H, im {'conjugated' if conjugate else 'not conjugated'}."
+        ),
+        "forward": {
+            "model": {"recipe": forward_recipe, "modelFile": ""},
+            "survey": survey,
+            "method": method,
+            "data": {"synthetic": {"enabled": False, "noisePct": 0.01,
+                                    "seed": 20260905, "floorRel": 0.001}},
+        },
+        "inversion": {
+            "model": {"recipe": inversion_recipe},
+            "survey": survey,
+            "method": method,
+            "inverse": {
+                "initialModel": {"sigmaGround": float(sigma_background)},
+                "parametrization": {
+                    "type": "boundedLogit", "ecMin": 1e-4, "ecMax": 1.0,
+                },
+                "regularization": {
+                    "smallestModel": False, "smallestWeight": 1,
+                    "smoothX": 1, "smoothY": 1, "smoothZ": 2,
+                },
+                "gn": {
+                    "maxIterations": 20,
+                    "lambda0": 1,
+                    "lambdaCooling": 0.3,
+                    "lambdaMin": 1e-12,
+                    "rmsTarget": 1.2,
+                    "direction": "verticalSmw",
+                    "precisionSwitchRms": 0,
+                    "blockFeed": {
+                        "baseRows": 0, "growth": 1, "stopDirectionChange": 0,
+                        "maxBlocks": 0, "compensate": False,
+                    },
+                },
+            },
+            "data": {
+                "dataWeights": {
+                    "mode": "relativeNoise", "noisePct": 0.03, "floorRel": 0.001,
+                },
+                "obsData": str(obs_path.resolve()),
+            },
+        },
+        "run": {
+            "workDir": "",
+            "farmGroups": 4,
+            "maxItersOverride": 0,
+            "resume": -1,
+            "fieldCacheMmap": "auto",
+            "fieldCacheMmapAutoMB": 4096,
+            "smwStoreMmap": "auto",
+            "smwStoreMmapAutoMB": 4096,
+            "jacMaxCols": 750,
+            "fwdRHSBatchCols": 750,
+            "fwdRHSBatchMB": 4096,
+            "jacGroupFreqMerge": True,
+            "rowOrder": "freq-spatial",
+            "mumpsRhsSparseRatio": 0.1,
+        },
+    }
+    case_path = out_dir / "case.json" if write_case else None
+    if case_path is not None:
+        case_path.write_text(json.dumps(case, indent=1, ensure_ascii=False), encoding="utf-8")
+
+    sidecar = {
+        "format": "temspectrum-octreeem-v1",
+        "origin_m": [origin_x, origin_y, 0.0],
+        "frequencies_hz": freqs,
+        "n_stations": len(positions),
+        "n_rows": len(rows),
+        "conjugate_imag": bool(conjugate),
+        "z_mode": z_mode,
+        "rx_offset_m": list(rx),
+        "source_offset_m": list(src_offset),
+        "case_moment_A_m2": moment_value,
+        "units": {"obs": "H (A/m)", "case_moment": "A*m^2"},
+        "obs_path": str(obs_path.resolve()),
+        "case_path": None if case_path is None else str(case_path.resolve()),
+        "notes": (
+            "case.json is a runnable template: check the mesh recipe, IE boxes "
+            "and inversion parameters for your survey before a long run. "
+            "octreeEM's dataWeights are global relative-noise; the per-point "
+            "standard deviations are in the standard data file."
+        ),
+    }
+    sidecar_path = out_dir / "export.json"
+    sidecar_path.write_text(json.dumps(sidecar, indent=2, ensure_ascii=False), encoding="utf-8")
+    if verbose:
+        print(
+            f"octreeEM export: {len(positions)} stations, {len(rows)} rows, "
+            f"{len(freqs)} freqs -> {out_dir}"
+        )
+    return OctreeEMExport(
+        obs_path=obs_path,
+        case_path=case_path,
+        sidecar_path=sidecar_path,
+        origin=origin,
+        frequencies=freq,
+        n_stations=len(positions),
+        n_rows=len(rows),
+    )

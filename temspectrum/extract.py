@@ -1,11 +1,26 @@
 # -*- coding: utf-8 -*-
-"""Extraction of the complex frequency response from gate data.
+"""Extraction of the complex frequency response and its uncertainty.
 
 Two independent log-domain inversions are run: one for the real part of
 the spectrum (cosine representation) and one for the imaginary part (sine
 representation).  Both use the same observed data and the same forward
 operator; for a physical, causal spectrum the two reconstructions of the
 time-domain response agree.
+
+Uncertainty
+-----------
+The Gauss-Newton solver returns the inverse Hessian in the log-spectrum
+space, ``C_x``.  With ``p = -B_part = exp(x)`` the delta method gives
+
+    C_B = diag(p) C_x diag(p),
+    sigma_B = sqrt(diag(C_B)),
+
+the posterior (regularised) standard deviation of the spectrum part.  It is
+stored on every :class:`BranchResult` and propagated to ``|B|`` in
+:class:`SpectrumResult`.
+
+Gates with non-finite / non-positive data or errors are ignored, so a
+station with missing gates can be passed directly (NaNs are allowed).
 """
 
 from __future__ import annotations
@@ -29,14 +44,20 @@ class BranchResult:
     part: str
     frequency: np.ndarray
     spectrum: np.ndarray
+    std: np.ndarray
     predicted: tuple[np.ndarray, ...]
     relative_misfit: tuple[float, ...]
     log_rms: tuple[float, ...]
+    valid: tuple[np.ndarray, ...]
     solver: GNResult
 
     @property
     def rms(self) -> float:
         return self.solver.rms
+
+    @property
+    def relative_std(self) -> np.ndarray:
+        return self.std / np.maximum(np.abs(self.spectrum), _TINY)
 
 
 @dataclass
@@ -57,8 +78,34 @@ class SpectrumResult:
         return real + 1j * imag
 
     @property
+    def std_real(self) -> np.ndarray | None:
+        branch = self.branches.get("real")
+        return None if branch is None else branch.std
+
+    @property
+    def std_imag(self) -> np.ndarray | None:
+        branch = self.branches.get("imag")
+        return None if branch is None else branch.std
+
+    @property
     def amplitude(self) -> np.ndarray:
         return np.abs(self.complex)
+
+    @property
+    def amplitude_std(self) -> np.ndarray:
+        """First-order uncertainty of ``|B|`` from the real/imag variances."""
+        amp = self.amplitude
+        out = np.zeros_like(amp)
+        if self.std_real is None or self.std_imag is None:
+            std = self.std_real if self.std_real is not None else self.std_imag
+            return np.abs(std) if std is not None else out
+        mask = amp > 0
+        out[mask] = np.sqrt(
+            (self.real[mask] / amp[mask] * self.std_real[mask]) ** 2
+            + (self.imag[mask] / amp[mask] * self.std_imag[mask]) ** 2
+        )
+        out[~mask] = np.sqrt(self.std_real[~mask] ** 2 + self.std_imag[~mask] ** 2)
+        return out
 
     @property
     def phase(self) -> np.ndarray:
@@ -72,17 +119,40 @@ class SpectrumResult:
         for part, branch in self.branches.items():
             lines.append(
                 f"  {part:4s}: solver RMS={branch.solver.rms:.3f}, "
-                f"mean relative misfit={np.mean(branch.relative_misfit):.3%}, "
+                f"mean relative misfit={np.nanmean(branch.relative_misfit):.3%}, "
+                f"median rel. std (all f)={np.median(branch.relative_std):.3%}, "
                 f"iterations={branch.solver.iterations}"
             )
         return "\n".join(lines)
+
+
+def _subset_obj_weights(obj_weights, full_indices, n_full):
+    """Map user weights given for all channels to the active channels."""
+    if obj_weights is None:
+        return None
+    if np.ndim(obj_weights) == 0:
+        idx = int(obj_weights)
+        if idx not in full_indices:
+            raise ValueError(
+                f"obj_weights selects channel {idx}, but that channel has no valid gates"
+            )
+        return full_indices.index(idx)
+    w = np.asarray(obj_weights, dtype=float).ravel()
+    if w.size != n_full:
+        raise ValueError(
+            f"obj_weights has length {w.size}, expected {n_full} (one per channel)"
+        )
+    active = np.array([w[i] for i in full_indices], dtype=float)
+    if active.sum() <= 0:
+        raise ValueError("the active channels have zero total obj_weights")
+    return active
 
 
 def _one_part(
     operator: ForwardOperator,
     part: str,
     observed,
-    weights,
+    relative_errors,
     reference_part,
     *,
     lambda_factor: float,
@@ -110,32 +180,47 @@ def _one_part(
     step_matrix = operator.step_matrix(part)
     g_ref = np.log((step_matrix @ p_ref) ** 2 + _TINY)
 
-    y_list, fwd_list, jac_list = [], [], []
+    entries = []
+    y_list, fwd_list, jac_list, weight_list = [], [], [], []
     for j, channel in enumerate(operator.channels):
-        A = operator.matrix(channel, part)
-        y = np.asarray(observed[j], dtype=float)
-        if y.shape != channel.times.shape:
+        A_full = operator.matrix(channel, part)
+        y_full = np.asarray(observed[j], dtype=float)
+        rel_full = np.asarray(relative_errors[j], dtype=float)
+        if y_full.shape != channel.times.shape:
             raise ValueError(
-                f"channel {channel.name}: data length {y.size} != "
+                f"channel {channel.name}: data length {y_full.size} != "
                 f"number of gates {channel.times.size}"
             )
-        if np.any(y <= 0):
-            raise ValueError(
-                f"channel {channel.name}: log-domain inversion requires positive data"
-            )
+        valid = (
+            np.isfinite(y_full)
+            & (y_full > 0)
+            & np.isfinite(rel_full)
+            & (rel_full > 0)
+        )
+        if np.count_nonzero(valid) < 2:
+            if verbose:
+                print(f"  channel {channel.name}: fewer than 2 valid gates, skipped")
+            continue
 
+        A = A_full[valid]
+        y = y_full[valid]
+        w = 1.0 / (2.0 * rel_full[valid])
         ref_pred = A @ (-p_ref)
         if np.mean(np.sign(ref_pred) * np.sign(y)) < 0:
             raise ValueError(
                 f"channel {channel.name}: observed data and reference response have "
                 "opposite signs; multiply the data (and the reference) by -1"
             )
-
+        entries.append({"full_index": j, "valid": valid, "A": A, "y": y})
         y_list.append(np.log(y * y))
+        weight_list.append(w)
         fwd_list.append(lambda x, A=A: np.log((A @ np.exp(x)) ** 2 + _TINY))
         jac_list.append(
             lambda x, A=A: (2.0 / (A @ np.exp(x)))[:, None] * A * np.exp(x)[None, :]
         )
+
+    if not entries:
+        raise ValueError("no channel has at least two valid gates")
 
     def g_fwd(x):
         return np.log((step_matrix @ np.exp(x)) ** 2 + _TINY)
@@ -146,10 +231,14 @@ def _one_part(
 
     dx_diff = difference_matrix(n_freq, 1)
     dg_diff = difference_matrix(n_step, 2)
+    active_indices = [entry["full_index"] for entry in entries]
+    obj_weights_active = _subset_obj_weights(
+        obj_weights, active_indices, len(operator.channels)
+    )
 
     solver = gauss_newton_multi(
         y_list,
-        weights,
+        weight_list,
         fwd_list,
         jac_list,
         g_ref,
@@ -162,7 +251,7 @@ def _one_part(
         lambda_factor=lambda_factor,
         max_iter=max_iter,
         rms_tol=rms_tol,
-        obj_weights=obj_weights,
+        obj_weights=obj_weights_active,
         rms_stop=rms_stop,
         mgda_norm=mgda_norm,
         mgda_weight_mode=mgda_weight_mode,
@@ -173,22 +262,40 @@ def _one_part(
 
     p = np.exp(solver.x)
     spectrum = -p
-    predicted, rel_misfit, log_rms = [], [], []
+    # delta method: diag(C_B) = p**2 * diag(C_x)
+    var_b = p * p * np.diag(solver.covariance)
+    std = np.sqrt(np.maximum(var_b, 0.0))
+
+    predicted, rel_misfit, log_rms, valid_masks = [], [], [], []
+    by_index = {entry["full_index"]: entry for entry in entries}
     for j, channel in enumerate(operator.channels):
-        A = operator.matrix(channel, part)
-        pred = -(A @ p)
-        y = np.asarray(observed[j], dtype=float)
-        predicted.append(pred)
-        rel_misfit.append(float(np.sqrt(np.mean(((pred - y) / y) ** 2))))
-        log_rms.append(float(np.sqrt(np.mean((np.log(pred * pred) - np.log(y * y)) ** 2))))
+        full = np.full(channel.n_gates, np.nan, dtype=float)
+        valid = np.isfinite(np.asarray(observed[j], dtype=float))
+        entry = by_index.get(j)
+        if entry is not None:
+            valid = entry["valid"]
+            pred = -(entry["A"] @ p)
+            full[valid] = pred
+            y = entry["y"]
+            rel_misfit.append(float(np.sqrt(np.mean(((pred - y) / y) ** 2))))
+            log_rms.append(
+                float(np.sqrt(np.mean((np.log(pred * pred) - np.log(y * y)) ** 2)))
+            )
+        else:
+            rel_misfit.append(float("nan"))
+            log_rms.append(float("nan"))
+        predicted.append(full)
+        valid_masks.append(valid)
 
     return BranchResult(
         part=part,
         frequency=operator.frequencies,
         spectrum=spectrum,
+        std=std,
         predicted=tuple(predicted),
         relative_misfit=tuple(rel_misfit),
         log_rms=tuple(log_rms),
+        valid=tuple(valid_masks),
         solver=solver,
     )
 
@@ -211,7 +318,7 @@ def extract_spectrum(
     fliege_beta: float = 0.5,
     verbose: bool = True,
 ) -> SpectrumResult:
-    """Extract the complex spectrum from waveform-convolved gate data.
+    """Extract the complex spectrum and its standard deviation.
 
     Parameters
     ----------
@@ -219,16 +326,16 @@ def extract_spectrum(
         Built by :func:`temspectrum.forward.build_operator`.
     observed : sequence[ndarray]
         One observed decay per channel, in the same order as
-        ``operator.channels`` and on the same gate times.  Values must be
-        positive and in the same sign convention as ``reference``.
+        ``operator.channels`` and on the same gate times.  Non-finite or
+        non-positive gates are ignored (NaNs are allowed).
     reference : ndarray
         Reference complex spectrum ``B_ref`` on ``operator.frequencies``.
-        For a loop over a layered earth use
-        :mod:`temspectrum.reference`; the reference sets the low-frequency
-        behaviour and the sign convention of the result.
+        The reference sets the low-frequency behaviour and the sign
+        convention of the result.
     relative_error : float or sequence
         Relative data uncertainty (scalar or one value/array per channel).
-        The log-domain weight is ``1 / (2 * relative_error)``.
+        The log-domain weight is ``1 / (2 * relative_error)``.  Gates with
+        non-finite or non-positive errors are ignored.
     part : {'both', 'real', 'imag'}
         Which part(s) of the spectrum to invert.
     lambda_factor, max_iter, rms_tol, obj_weights, rms_stop, mgda_norm,
@@ -238,6 +345,10 @@ def extract_spectrum(
     Returns
     -------
     SpectrumResult
+        ``branches[part].spectrum`` is the spectrum part (T/A),
+        ``branches[part].std`` its posterior standard deviation, and
+        ``branches[part].predicted`` the reconstructed decay (NaN at
+        ignored gates).
     """
     observed = tuple(np.asarray(y, dtype=float) for y in observed)
     if len(observed) != len(operator.channels):
@@ -249,6 +360,8 @@ def extract_spectrum(
         raise ValueError(
             f"reference has shape {reference.shape}, expected {operator.frequencies.shape}"
         )
+    if part not in ("both", "real", "imag"):
+        raise ValueError("part must be 'both', 'real' or 'imag'")
 
     if isinstance(relative_error, (list, tuple)):
         rel = [np.asarray(r, dtype=float) for r in relative_error]
@@ -263,11 +376,7 @@ def extract_spectrum(
                 )
     else:
         rel = [np.full(y.size, float(relative_error)) for y in observed]
-    for r in rel:
-        if np.any(r <= 0) or np.any(~np.isfinite(r)):
-            raise ValueError("relative_error must be positive and finite")
 
-    weights = [1.0 / (2.0 * r) for r in rel]
     parts = ("real", "imag") if part == "both" else (part,)
     branches = {}
     for name in parts:
@@ -277,7 +386,7 @@ def extract_spectrum(
             operator,
             name,
             observed,
-            weights,
+            rel,
             reference.real if name == "real" else reference.imag,
             lambda_factor=lambda_factor,
             max_iter=max_iter,
