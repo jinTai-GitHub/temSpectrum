@@ -154,6 +154,7 @@ def export_octreeem(
     origin=None,
     terrain_file=None,
     terrain_refine_depth: int = 7,
+    terrain_following: bool = False,
     max_depth: int = 7,
     inv_top_z: float | None = None,
     inv_bottom_z: float | None = None,
@@ -330,6 +331,8 @@ def export_octreeem(
             inv_region=inv_region,
             inv_boundary_depth=inv_boundary_depth,
             inv_inside_depth=inv_inside_depth,
+            terrain_following=terrain_following,
+            inv_thickness=float(depth_m),
             sigma_background=sigma_background,
         )
     else:
@@ -483,6 +486,8 @@ def export_octreeem(
         "bbox": None if bbox is None else [float(v) for v in bbox],
         "terrain_file": None if terrain_file is None else str(Path(terrain_file).resolve()),
         "terrain_refine_depth": int(terrain_refine_depth) if terrain_file else None,
+        "terrain_following": bool(terrain_following) if terrain_file else False,
+        "inv_thickness_m": float(depth_m) if terrain_following else None,
         "inv_region": None if inv_region is None else [list(inv_region[0]), list(inv_region[1])],
         "rx_offset_m": list(rx),
         "source_offset_m": list(src_offset),

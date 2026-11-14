@@ -282,6 +282,33 @@ class TestTileAndTerrain(unittest.TestCase):
             self.assertGreater(inv["hi"][2], 0.0)
             self.assertEqual(case["inversion"]["data"]["dataWeights"]["noisePct"], 0.03)
 
+    def test_terrain_following_layer(self):
+        dataset = self._dataset()
+        bbox = (73900.0, 76100.0, 4069400.0, 4071100.0)
+        kept, _ = ts.clip_standard(dataset, bbox, max_rms=None,
+                                  max_rel_sigma=None,
+                                  rel_frequencies=(100.0, 400.0, 1600.0))
+        grid = ts.terrain_grid(kept.stations, spacing=100.0, margin=100.0,
+                               origin=(73900.0, 4069400.0))
+        with tempfile.TemporaryDirectory() as tmp:
+            terrain = ts.write_terrain_grid(Path(tmp) / "terrain.xyz", grid)
+            export = ts.export_octreeem(
+                kept, Path(tmp), frequencies=(100.0, 400.0, 1600.0),
+                bbox=bbox, origin=(73900.0, 4069400.0),
+                terrain_file=terrain, terrain_following=True,
+                depth_m=300.0, margin_m=200.0,
+                inv_boundary_depth=5, inv_inside_depth=5,
+            )
+            case = json.loads(export.case_path.read_text(encoding="utf-8"))
+            ents = case["inversion"]["model"]["recipe"]["geometry"]["entities"]
+            layer = [e for e in ents if e["name"] == "inv_region"][0]
+            self.assertEqual(layer["kind"], "terrainLayer")
+            self.assertAlmostEqual(layer["thickness"], 300.0)
+            domain = [d for d in case["inversion"]["model"]["recipe"]["mesh"]["domain"]
+                      if d["name"] == "inv_region"][0]
+            self.assertEqual(domain["boundaryDepth"], 5)
+            self.assertEqual(domain["insideDepth"], 5)
+
 
 if __name__ == "__main__":
     unittest.main()

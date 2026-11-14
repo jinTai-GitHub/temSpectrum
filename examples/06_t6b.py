@@ -159,6 +159,7 @@ def main():
         z_mode="absolute",
         terrain_file=terrain_path,
         terrain_refine_depth=6,
+        terrain_following=True,
         max_depth=6,
         inv_boundary_depth=5,
         inv_inside_depth=5,
@@ -201,6 +202,8 @@ def main():
             "max_depth": 6,
             "inv_boundary_depth": 5,
             "inv_inside_depth": 5,
+            "terrain_following": True,
+            "inv_thickness_m": float(args.depth),
             "depth_m": float(args.depth),
         },
         "inversion": {

@@ -294,14 +294,20 @@ def terrain_recipe(
     inv_region=None,
     inv_boundary_depth: int = 6,
     inv_inside_depth: int = 5,
+    terrain_following: bool = False,
+    inv_thickness: float | None = None,
     sigma_background: float = 0.01,
     sigma_air: float = 1e-8,
 ):
     """Build a v4 mesh recipe with a real terrain entity.
 
     ``inv_region`` is ``(lo, hi)`` for the inversion box or ``None`` for a
-    forward-only recipe.  The terrain entity must come after ``base`` and
-    before any box; the terrain file path is written verbatim (absolute).
+    forward-only recipe.  ``terrain_following=True`` replaces the box with a
+    ``terrainLayer`` entity: the inversion domain follows ``z=h(x,y)`` down
+    by ``inv_thickness`` metres, so the shallow terrain wedge is inverted
+    instead of being fixed background.  The terrain entity must come after
+    ``base`` and before any box/layer; the terrain file path is written
+    verbatim (absolute).
     """
     entities = [
         {"name": "air", "kind": "base"},
@@ -321,14 +327,29 @@ def terrain_recipe(
     ]
     if inv_region is not None:
         inv_lo, inv_hi = inv_region
-        entities.append(
-            {
-                "name": "inv_region",
-                "kind": "box",
-                "lo": [float(v) for v in inv_lo],
-                "hi": [float(v) for v in inv_hi],
-            }
-        )
+        if terrain_following:
+            if inv_thickness is None or float(inv_thickness) <= 0:
+                raise ValueError("terrain_following requires a positive inv_thickness")
+            entities.append(
+                {
+                    "name": "inv_region",
+                    "kind": "terrainLayer",
+                    "file": str(Path(terrain_file).resolve()),
+                    "thickness": float(inv_thickness),
+                    "refineDepth": int(inv_boundary_depth),
+                    "lo": [float(inv_lo[0]), float(inv_lo[1]), 0.0],
+                    "hi": [float(inv_hi[0]), float(inv_hi[1]), 0.0],
+                }
+            )
+        else:
+            entities.append(
+                {
+                    "name": "inv_region",
+                    "kind": "box",
+                    "lo": [float(v) for v in inv_lo],
+                    "hi": [float(v) for v in inv_hi],
+                }
+            )
         domain.append(
             {
                 "name": "inv_region",
