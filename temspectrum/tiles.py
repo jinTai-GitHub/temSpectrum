@@ -294,6 +294,7 @@ def terrain_recipe(
     inv_region=None,
     inv_boundary_depth: int = 6,
     inv_inside_depth: int = 5,
+    inv_top_offset: float | None = None,
     terrain_following: bool = False,
     inv_thickness: float | None = None,
     sigma_background: float = 0.01,
@@ -330,6 +331,9 @@ def terrain_recipe(
         if terrain_following:
             if inv_thickness is None or float(inv_thickness) <= 0:
                 raise ValueError("terrain_following requires a positive inv_thickness")
+            if inv_top_offset is None:
+                # half of the z cell at the layer boundary depth
+                inv_top_offset = 0.5 * (float(hi[2]) - float(lo[2])) / (2.0 ** int(inv_boundary_depth))
             entities.append(
                 {
                     "name": "inv_region",
@@ -337,6 +341,7 @@ def terrain_recipe(
                     "file": str(Path(terrain_file).resolve()),
                     "thickness": float(inv_thickness),
                     "refineDepth": int(inv_boundary_depth),
+                    "topOffset": float(inv_top_offset),
                     "lo": [float(inv_lo[0]), float(inv_lo[1]), 0.0],
                     "hi": [float(inv_hi[0]), float(inv_hi[1]), 0.0],
                 }

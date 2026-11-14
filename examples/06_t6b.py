@@ -55,6 +55,7 @@ def parse_args():
     parser.add_argument("--spacing", type=float, default=50.0, help="terrain grid spacing (m)")
     parser.add_argument("--margin", type=float, default=500.0, help="mesh/terrain margin (m)")
     parser.add_argument("--depth", type=float, default=400.0, help="inversion depth below lowest ground (m)")
+    parser.add_argument("--row-std", action="store_true", help="use per-row SPEC_STD as data weights")
     parser.add_argument("--no-validate", action="store_true")
     return parser.parse_args()
 
@@ -168,6 +169,7 @@ def main():
         margin_m=args.margin,
         case_name="t6b_salinas",
         conjugate=False,
+        use_row_std=args.row_std,
     )
     if export.case_path is None:
         raise SystemExit("export did not write a case (write_case=False)")
@@ -210,6 +212,8 @@ def main():
             "max_iterations": inv["inverse"]["gn"]["maxIterations"],
             "rms_target": inv["inverse"]["gn"]["rmsTarget"],
             "noise_pct": case["inversion"]["data"]["dataWeights"]["noisePct"],
+            "weights_mode": case["inversion"]["data"]["dataWeights"].get("mode"),
+            "row_std": bool(args.row_std),
             "farm_groups": case["run"]["farmGroups"],
         },
         "paths": {

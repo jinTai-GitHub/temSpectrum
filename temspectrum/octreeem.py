@@ -54,6 +54,7 @@ class OctreeEMExport:
     frequencies: np.ndarray
     n_stations: int
     n_rows: int
+    std_path: Path | None = None
 
 
 def select_frequencies(dataset: StandardDataset, requested=None) -> tuple[np.ndarray, np.ndarray]:
@@ -151,6 +152,7 @@ def export_octreeem(
     max_stations: int | None = None,
     conjugate: bool = True,
     z_mode: str = "agl",
+    use_row_std: bool = False,
     origin=None,
     terrain_file=None,
     terrain_refine_depth: int = 7,
@@ -160,6 +162,7 @@ def export_octreeem(
     inv_bottom_z: float | None = None,
     inv_boundary_depth: int = 6,
     inv_inside_depth: int = 5,
+    inv_top_offset: float | None = None,
     rx_offset=None,
     loop_area: float | None = None,
     moment: float | None = None,
@@ -229,20 +232,17 @@ def export_octreeem(
         z_mode = "absolute"
 
     rows, positions, rec_keys = [], [], []
+    sigma_rows: list[float] = []
     for i, station in enumerate(stations, start=1):
         spec = station.spectrum
         values = []
-        bad = False
         for j in freq_idx:
             b = complex(spec.real[j], spec.imag[j]) if spec.real is not None else complex(np.nan, np.nan)
             if not np.isfinite(b.real) or not np.isfinite(b.imag):
-                bad = True
-                break
+                raise ValueError(f"non-finite spectrum at station {station.line_no}/{station.record}")
             h = b / MU0
             im = -h.imag if conjugate else h.imag
             values.append((float(h.real), float(im)))
-        if bad:
-            continue
 
         x = float(station.utmx) - origin_x
         y = float(station.utmy) - origin_y
@@ -257,7 +257,7 @@ def export_octreeem(
         rec_key = f"rec{len(positions) + 1:04d}"
         positions.append([rec[0], rec[1], rec[2]])
         rec_keys.append(rec_key)
-        for f, (re, im) in zip(freq, values):
+        for j, (f, (re, im)) in enumerate(zip(freq, values)):
             rows.append(
                 [
                     source_key,
@@ -270,6 +270,13 @@ def export_octreeem(
                     f"{re:.12e}", f"{im:.12e}",
                 ]
             )
+            if use_row_std:
+                if spec.std_real is None or spec.std_imag is None:
+                    raise ValueError("use_row_std requires spectrum std_real/std_imag")
+                sr = float(spec.std_real[j])
+                si = float(spec.std_imag[j])
+                # one sigma per complex AEM row: rms of the two components
+                sigma_rows.append(float(np.hypot(sr, si) / np.sqrt(2.0) / MU0))
 
     if not rows:
         raise ValueError("no station had finite spectra at the selected frequencies")
@@ -277,6 +284,17 @@ def export_octreeem(
     obs_path = out_dir / obs_name
     lines_out = [OBS_META, OBS_HEADER] + [" ".join(r) for r in rows]
     obs_path.write_text("\n".join(lines_out) + "\n", encoding="utf-8")
+    std_path = None
+    if use_row_std:
+        if len(sigma_rows) != len(rows):
+            raise ValueError("row sigma count does not match observation rows")
+        std_path = out_dir / "row_sigma.txt"
+        std_path.write_text(
+            "# sigma per vfem-obs row, A/m (H); one value per line\n"
+            + "\n".join(f"{v:.12e}" for v in sigma_rows)
+            + "\n",
+            encoding="utf-8",
+        )
 
     # ---- survey / case --------------------------------------------------
     freqs = [float(v) for v in freq]
@@ -331,6 +349,7 @@ def export_octreeem(
             inv_region=inv_region,
             inv_boundary_depth=inv_boundary_depth,
             inv_inside_depth=inv_inside_depth,
+            inv_top_offset=inv_top_offset,
             terrain_following=terrain_following,
             inv_thickness=float(depth_m),
             sigma_background=sigma_background,
@@ -471,6 +490,15 @@ def export_octreeem(
         )
         case["inversion"]["data"]["dataWeights"].update({"noisePct": 0.03, "floorRel": 1e-3})
         case["run"].update({"farmGroups": 4, "jacMaxCols": 750})
+    if use_row_std:
+        if std_path is None:
+            raise ValueError("use_row_std requires a written std_path")
+        case["inversion"]["data"]["dataWeights"] = {
+            "mode": "stdFile",
+            "stdFile": str(std_path.resolve()),
+            "noisePct": 0.03,
+            "floorRel": 0.001,
+        }
     case_path = out_dir / "case.json" if write_case else None
     if case_path is not None:
         case_path.write_text(json.dumps(case, indent=1, ensure_ascii=False), encoding="utf-8")
@@ -481,6 +509,7 @@ def export_octreeem(
         "frequencies_hz": freqs,
         "n_stations": len(positions),
         "n_rows": len(rows),
+        "row_std_file": None if std_path is None else str(std_path.resolve()),
         "conjugate_imag": bool(conjugate),
         "z_mode": z_mode,
         "bbox": None if bbox is None else [float(v) for v in bbox],
@@ -488,6 +517,7 @@ def export_octreeem(
         "terrain_refine_depth": int(terrain_refine_depth) if terrain_file else None,
         "terrain_following": bool(terrain_following) if terrain_file else False,
         "inv_thickness_m": float(depth_m) if terrain_following else None,
+        "inv_top_offset_m": inv_top_offset if terrain_following else None,
         "inv_region": None if inv_region is None else [list(inv_region[0]), list(inv_region[1])],
         "rx_offset_m": list(rx),
         "source_offset_m": list(src_offset),
@@ -517,4 +547,5 @@ def export_octreeem(
         frequencies=freq,
         n_stations=len(positions),
         n_rows=len(rows),
+        std_path=std_path,
     )
