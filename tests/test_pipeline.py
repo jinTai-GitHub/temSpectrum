@@ -199,6 +199,7 @@ class TestOctreeEMExport(unittest.TestCase):
             rec_key = receiver["keys"][0]
             for row in rows:
                 self.assertEqual(row[0], "AEM")
+                self.assertAlmostEqual(float(row[7]), 1.0, places=5)
                 self.assertEqual(row[9], rec_key)
                 self.assertAlmostEqual(float(row[1]) - float(row[10]), 13.25, places=5)
                 self.assertAlmostEqual(float(row[3]) - float(row[12]), -2.0, places=5)
@@ -207,6 +208,79 @@ class TestOctreeEMExport(unittest.TestCase):
             h = (-1e-11 - 3e-11j) / mu0
             self.assertAlmostEqual(float(rows[0][16]), h.real, places=12)
             self.assertAlmostEqual(float(rows[0][17]), -h.imag, places=12)
+
+
+class TestTileAndTerrain(unittest.TestCase):
+    def _dataset(self):
+        freq = np.array([100.0, 400.0, 1600.0])
+        spec = ts.SampledSpectrum(
+            frequency=freq,
+            real=np.array([-1e-11, -2e-11, -3e-11]),
+            imag=np.array([-3e-11, -4e-11, -5e-11]),
+            std_real=np.array([1e-12, 2e-12, 3e-12]),
+            std_imag=np.array([3e-12, 4e-12, 5e-12]),
+        )
+        stations = []
+        for i, (x, y, z) in enumerate(
+            [(74000.0, 4069500.0, 10.0), (75000.0, 4070000.0, 30.0),
+             (76000.0, 4071000.0, 20.0), (80000.0, 4071000.0, 5.0)]
+        ):
+            stations.append(
+                ts.StationSpectrum(
+                    line_no=206301, record=i + 1, utmx=x, utmy=y,
+                    timestamp=42873.1 + i, elevation=z, alt=40.0,
+                    invalt=40.0 - z, invaltstd=0.02, spectrum=spec,
+                )
+            )
+        return ts.StandardDataset(frequencies=freq, stations=stations)
+
+    def test_clip_and_terrain(self):
+        dataset = self._dataset()
+        bbox = (73900.0, 76100.0, 4069400.0, 4071100.0)
+        kept, stats = ts.clip_standard(
+            dataset, bbox, max_rms=None, max_rel_sigma=None,
+            rel_frequencies=(100.0, 400.0, 1600.0),
+        )
+        self.assertEqual(stats["n_in_bbox"], 3)
+        self.assertEqual(stats["n_kept"], 3)
+        grid = ts.terrain_grid(kept.stations, spacing=100.0, margin=100.0,
+                               origin=(73900.0, 4069400.0))
+        self.assertGreaterEqual(grid.nx, 3)
+        self.assertGreaterEqual(grid.ny, 3)
+        self.assertAlmostEqual(grid.height(74000.0 - 73900.0, 4069500.0 - 4069400.0),
+                               -10.0, delta=2.0)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = ts.write_terrain_grid(Path(tmp) / "terrain.xyz", grid)
+            text = path.read_text(encoding="utf-8").splitlines()
+            self.assertTrue(text[0].startswith("# vfem-terrain"))
+            self.assertEqual(len(text), 2 + grid.ny)
+
+    def test_terrain_case(self):
+        dataset = self._dataset()
+        bbox = (73900.0, 76100.0, 4069400.0, 4071100.0)
+        kept, _ = ts.clip_standard(dataset, bbox, max_rms=None,
+                                  max_rel_sigma=None,
+                                  rel_frequencies=(100.0, 400.0, 1600.0))
+        grid = ts.terrain_grid(kept.stations, spacing=100.0, margin=100.0,
+                               origin=(73900.0, 4069400.0))
+        with tempfile.TemporaryDirectory() as tmp:
+            terrain = ts.write_terrain_grid(Path(tmp) / "terrain.xyz", grid)
+            export = ts.export_octreeem(
+                kept, Path(tmp), frequencies=(100.0, 400.0, 1600.0),
+                bbox=bbox, origin=(73900.0, 4069400.0),
+                terrain_file=terrain, depth_m=300.0, margin_m=200.0,
+            )
+            case = json.loads(export.case_path.read_text(encoding="utf-8"))
+            for seg in ("forward", "inversion"):
+                ents = case[seg]["model"]["recipe"]["geometry"]["entities"]
+                self.assertEqual(ents[0]["kind"], "base")
+                self.assertEqual(ents[1]["kind"], "terrain")
+                self.assertTrue(Path(ents[1]["file"]).exists())
+            inv = [e for e in case["inversion"]["model"]["recipe"]["geometry"]["entities"]
+                   if e["name"] == "inv_region"][0]
+            self.assertAlmostEqual(inv["lo"][2], -10.0, delta=1e-6)
+            self.assertGreater(inv["hi"][2], 0.0)
+            self.assertEqual(case["inversion"]["data"]["dataWeights"]["noisePct"], 0.03)
 
 
 if __name__ == "__main__":

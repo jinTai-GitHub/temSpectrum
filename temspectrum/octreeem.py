@@ -27,6 +27,7 @@ from pathlib import Path
 import numpy as np
 
 from .standard import StandardDataset
+from .tiles import terrain_recipe
 
 __all__ = ["OctreeEMExport", "select_frequencies", "export_octreeem"]
 
@@ -81,10 +82,17 @@ def select_frequencies(dataset: StandardDataset, requested=None) -> tuple[np.nda
     return requested[order], np.asarray(idx, dtype=int)[order]
 
 
-def _select_stations(dataset: StandardDataset, lines, every, max_stations):
+def _select_stations(dataset: StandardDataset, lines, every, max_stations, bbox=None):
     stations = [
         s for s in dataset.sorted_stations() if s.flag == 0 and s.spectrum is not None
     ]
+    if bbox is not None:
+        xmin, xmax, ymin, ymax = (float(v) for v in bbox)
+        stations = [
+            s
+            for s in stations
+            if xmin <= s.utmx <= xmax and ymin <= s.utmy <= ymax
+        ]
     if lines is not None:
         wanted = {int(v) for v in lines}
         stations = [s for s in stations if int(s.line_no) in wanted]
@@ -138,10 +146,19 @@ def export_octreeem(
     *,
     frequencies=None,
     lines=None,
+    bbox=None,
     every: int = 1,
     max_stations: int | None = None,
     conjugate: bool = True,
     z_mode: str = "agl",
+    origin=None,
+    terrain_file=None,
+    terrain_refine_depth: int = 7,
+    max_depth: int = 7,
+    inv_top_z: float | None = None,
+    inv_bottom_z: float | None = None,
+    inv_boundary_depth: int = 6,
+    inv_inside_depth: int = 5,
     rx_offset=None,
     loop_area: float | None = None,
     moment: float | None = None,
@@ -192,16 +209,23 @@ def export_octreeem(
     if rx_offset is None:
         rx_offset = tuple(acquisition.get("rx_offset_m", (-13.25, 0.0, -2.0)))
     freq, freq_idx = select_frequencies(dataset, frequencies)
-    stations = _select_stations(dataset, lines, every, max_stations)
+    stations = _select_stations(dataset, lines, every, max_stations, bbox=bbox)
     if not stations:
         raise ValueError("no usable stations after filtering")
 
-    origin_x = float(min(s.utmx for s in stations))
-    origin_y = float(min(s.utmy for s in stations))
+    if origin is None:
+        origin_x = float(min(s.utmx for s in stations))
+        origin_y = float(min(s.utmy for s in stations))
+    else:
+        origin_x = float(origin[0])
+        origin_y = float(origin[1])
     origin = (origin_x, origin_y, 0.0)
     rx = tuple(float(v) for v in rx_offset)
     src_offset = (-rx[0], -rx[1], rx[2])  # source - receiver, z down
     moment_value = float(loop_area if moment is None else moment)
+    if terrain_file is not None:
+        # A terrain surface is only meaningful with absolute z.
+        z_mode = "absolute"
 
     rows, positions, rec_keys = [], [], []
     for i, station in enumerate(stations, start=1):
@@ -260,12 +284,57 @@ def export_octreeem(
     zs = [p[2] for p in positions]
     xmin, xmax = min(xs), max(xs)
     ymin, ymax = min(ys), max(ys)
-    z_air = min(zs) - 200.0
-    z_bottom = max(float(depth_m), 200.0) + 200.0
+    elevations = [float(s.elevation) for s in stations]
+    elev_max, elev_min = max(elevations), min(elevations)
+    if terrain_file is not None:
+        z_air = -elev_max - 200.0
+        z_bottom = -elev_min + max(float(depth_m), 200.0) + 200.0
+        # z is positive downwards.  A single axis-aligned inversion box
+        # cannot follow the terrain; put its top at the *lowest* ground
+        # (max h = -min(elevation)) so the box contains earth only.  The
+        # 0-~50 m wedge under higher terrain stays as fixed background.
+        # Placing the top at the highest terrain would include air above
+        # the lower ground, which is worse.
+        inv_top = (-elev_min) if inv_top_z is None else float(inv_top_z)
+        inv_bottom = (
+            -elev_min + float(depth_m) if inv_bottom_z is None else float(inv_bottom_z)
+        )
+        if inv_bottom <= inv_top:
+            raise ValueError("inv_bottom_z must be greater than inv_top_z")
+        inv_region = (
+            (xmin, ymin, inv_top),
+            (xmax, ymax, inv_bottom),
+        )
+    else:
+        z_air = min(zs) - 200.0
+        z_bottom = max(float(depth_m), 200.0) + 200.0
+        inv_region = None
     lo = (xmin - margin_m, ymin - margin_m, z_air)
     hi = (xmax + margin_m, ymax + margin_m, z_bottom)
-    forward_recipe = _recipe(lo, hi, depth_m, inv_region=False, sigma_bg=sigma_background)
-    inversion_recipe = _recipe(lo, hi, depth_m, inv_region=True, sigma_bg=sigma_background)
+    if terrain_file is not None:
+        forward_recipe = terrain_recipe(
+            lo,
+            hi,
+            terrain_file=terrain_file,
+            terrain_refine_depth=terrain_refine_depth,
+            max_depth=max_depth,
+            inv_region=None,
+            sigma_background=sigma_background,
+        )
+        inversion_recipe = terrain_recipe(
+            lo,
+            hi,
+            terrain_file=terrain_file,
+            terrain_refine_depth=terrain_refine_depth,
+            max_depth=max_depth,
+            inv_region=inv_region,
+            inv_boundary_depth=inv_boundary_depth,
+            inv_inside_depth=inv_inside_depth,
+            sigma_background=sigma_background,
+        )
+    else:
+        forward_recipe = _recipe(lo, hi, depth_m, inv_region=False, sigma_bg=sigma_background)
+        inversion_recipe = _recipe(lo, hi, depth_m, inv_region=True, sigma_bg=sigma_background)
 
     source = {
         "srcKey": source_key,
@@ -315,7 +384,8 @@ def export_octreeem(
             "TEM spectrum inversion input generated by temSpectrum. "
             f"origin=({origin_x:.3f}, {origin_y:.3f}) m; "
             f"{len(positions)} stations; freqs={freqs} Hz; "
-            f"spectrum converted B=mu0*H, im {'conjugated' if conjugate else 'not conjugated'}."
+            f"spectrum converted B=mu0*H, im {'conjugated' if conjugate else 'not conjugated'}; "
+            f"terrain={'DEM ' + str(Path(terrain_file).name) if terrain_file else 'flat'}."
         ),
         "forward": {
             "model": {"recipe": forward_recipe, "modelFile": ""},
@@ -375,6 +445,29 @@ def export_octreeem(
             "mumpsRhsSparseRatio": 0.1,
         },
     }
+    if terrain_file is not None:
+        # Field-data defaults: a little more conservative than the synthetic
+        # ch5 cases, but the same solver/regularisation pattern.
+        inv = case["inversion"]["inverse"]
+        inv["gn"].update(
+            {
+                "maxIterations": 30,
+                "rmsTarget": 1.0,
+                "lambda0": 1,
+                "lambdaCooling": 0.3,
+                "lambdaMin": 1e-12,
+                "direction": "verticalSmw",
+                "blockFeed": {
+                    "baseRows": 750,
+                    "growth": 1,
+                    "stopDirectionChange": 0,
+                    "maxBlocks": 0,
+                    "compensate": False,
+                },
+            }
+        )
+        case["inversion"]["data"]["dataWeights"].update({"noisePct": 0.03, "floorRel": 1e-3})
+        case["run"].update({"farmGroups": 4, "jacMaxCols": 750})
     case_path = out_dir / "case.json" if write_case else None
     if case_path is not None:
         case_path.write_text(json.dumps(case, indent=1, ensure_ascii=False), encoding="utf-8")
@@ -387,6 +480,10 @@ def export_octreeem(
         "n_rows": len(rows),
         "conjugate_imag": bool(conjugate),
         "z_mode": z_mode,
+        "bbox": None if bbox is None else [float(v) for v in bbox],
+        "terrain_file": None if terrain_file is None else str(Path(terrain_file).resolve()),
+        "terrain_refine_depth": int(terrain_refine_depth) if terrain_file else None,
+        "inv_region": None if inv_region is None else [list(inv_region[0]), list(inv_region[1])],
         "rx_offset_m": list(rx),
         "source_offset_m": list(src_offset),
         "case_moment_A_m2": moment_value,

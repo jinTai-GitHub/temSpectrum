@@ -51,8 +51,9 @@ from .dataset import (
     reference_from_model,
 )
 from .octreeem import OctreeEMExport, export_octreeem
+from .tiles import TerrainGrid, clip_standard, terrain_grid, write_terrain_grid
 from .workflow import WorkflowConfig, WorkflowResult, run_skytem_workflow
-from . import dataset, fit, octreeem, sampling, skytem, standard, workflow
+from . import dataset, fit, octreeem, sampling, skytem, standard, tiles, workflow
 
 __all__ = [
     "DLF",
@@ -90,6 +91,10 @@ __all__ = [
     "StandardDataset",
     "write_standard",
     "read_standard",
+    "TerrainGrid",
+    "clip_standard",
+    "terrain_grid",
+    "write_terrain_grid",
     "SkyTEMSurvey",
     "load_skytem_survey",
     "build_full_operator",
