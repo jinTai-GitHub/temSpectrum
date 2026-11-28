@@ -143,12 +143,13 @@ def main() -> None:
                      offset=("0.2c", "-0.2c"), font="9p,Times-Bold,black",
                      justify="TL", fill="white@25%", pen="0.2p,black")
 
-        fig.colorbar(
-            cmap=cpt,
-            position=Position("MR", cstype="outside", offset=(0.3, 0)),
-            length="8c", width="0.32c", orientation="vertical",
-            frame="af+l@~log@~@-10@- |B| (T/A)",
-        )
+        with pygmt.config(FONT_ANNOT_PRIMARY="14p", FONT_LABEL="14p"):
+            fig.colorbar(
+                cmap=cpt,
+                position=Position("MR", cstype="outside", offset=(0.3, 0)),
+                length="8c", width="0.32c", orientation="vertical",
+                frame="af+llog@-10@- |B| (T/A)",
+            )
 
         fig.savefig(outdir / f"{args.name}.png", dpi=args.dpi)
         fig.savefig(outdir / f"{args.name}.pdf")
